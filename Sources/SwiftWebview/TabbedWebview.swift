@@ -4,7 +4,8 @@ import cWebview
 /// One UI event loop and native window. Invoke page operations through dispatch.
 @available(macOS 10.15, *)
 public final class TabbedWebview: @unchecked Sendable {
-    private let root = Webview(false)
+    private let root: Webview
+    private let background: Bool
     private var native: UnsafeMutableRawPointer?
     public private(set) var pages: [String: Webview] = [:]
     public private(set) var selectedPage: String?
@@ -12,7 +13,10 @@ public final class TabbedWebview: @unchecked Sendable {
     public var onEvent: (@Sendable (String, String, String) -> Void)?
     public var onPageCreated: (@Sendable (String, Webview, String?) -> Void)?
 
-    public init() {
+    public init(background: Bool = false) {
+        if background { webview_tabs_enable_background() }
+        self.background = webview_tabs_is_background() != 0
+        self.root = Webview(false)
         root.setTitle("Logorythia Browser").setSize(1024, 720, .None)
         native = webview_tabs_create(root.wv, { event, page, value, context in
             guard let context, let event, let page, let value else { return nil }
@@ -49,8 +53,11 @@ public final class TabbedWebview: @unchecked Sendable {
     public func createPage(_ id: String, opener: String? = nil) -> Webview? {
         guard pages[id] == nil, native != nil else { return nil }
         let page = Webview(false, parentWindow: webview_get_window(root.wv))
+        guard webview_tabs_attach(native, page.wv, id) != 0 else {
+            page.destroy()
+            return nil
+        }
         pages[id] = page
-        webview_tabs_attach(native, page.wv, id)
         webview_tabs_interactive(native, id, 0)
         onPageCreated?(id, page, opener)
         return page
@@ -68,14 +75,15 @@ public final class TabbedWebview: @unchecked Sendable {
     public func select(_ id: String, show: Bool) {
         guard pages[id] != nil else { return }
         selectedPage = id
-        webview_tabs_select(native, id, show ? 1 : 0)
+        webview_tabs_select(native, id, show && !background ? 1 : 0)
     }
 
     public func setInteractive(_ id: String?) {
+        guard !background else { return }
         for pageID in pages.keys { webview_tabs_interactive(native, pageID, pageID == id ? 1 : 0) }
         interactivePage = id
     }
 
     public func setTitle(_ title: String, pageID: String) { webview_tabs_title(native, pageID, title) }
-    public func setVisible(_ visible: Bool) { webview_tabs_visible(native, visible ? 1 : 0) }
+    public func setVisible(_ visible: Bool) { webview_tabs_visible(native, visible && !background ? 1 : 0) }
 }
