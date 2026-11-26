@@ -193,6 +193,9 @@ public:
   HRESULT STDMETHODCALLTYPE
   Invoke(ICoreWebView2 * /*sender*/,
          ICoreWebView2PermissionRequestedEventArgs *args) {
+    if (webview_tabs_is_background()) {
+      return args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+    }
     COREWEBVIEW2_PERMISSION_KIND kind;
     args->get_PermissionKind(&kind);
     if (kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ) {
@@ -747,7 +750,7 @@ private:
   }
 
   noresult window_show() {
-    if (owns_window() && !m_is_window_shown) {
+    if (owns_window() && !m_is_window_shown && !webview_tabs_is_background()) {
       ShowWindow(m_window, SW_SHOW);
       UpdateWindow(m_window);
       SetFocus(m_window);
@@ -835,11 +838,17 @@ private:
   return window.chrome.webview.postMessage(message);\n\
 }");
     resize_webview();
-    m_controller->put_IsVisible(TRUE);
-    ShowWindow(m_widget, SW_SHOW);
-    UpdateWindow(m_widget);
-    if (owns_window()) {
-      focus_webview();
+    if (webview_tabs_is_background()) {
+      add_user_script(webview_tabs_background_script());
+      if (FAILED(settings->put_AreDefaultScriptDialogsEnabled(FALSE)) ||
+          FAILED(m_controller->put_IsVisible(FALSE))) {
+        return error_info{WEBVIEW_ERROR_INVALID_STATE, "Could not suppress WebView2 presentation"};
+      }
+    } else {
+      m_controller->put_IsVisible(TRUE);
+      ShowWindow(m_widget, SW_SHOW);
+      UpdateWindow(m_widget);
+      if (owns_window()) focus_webview();
     }
     return {};
   }

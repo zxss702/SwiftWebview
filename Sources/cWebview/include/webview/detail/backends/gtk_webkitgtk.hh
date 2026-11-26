@@ -239,7 +239,8 @@ protected:
 
   user_script add_user_script_impl(const std::string &js) override {
     auto *wk_script = webkit_user_script_new(
-        js.c_str(), WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
+        js.c_str(), js == webview_tabs_background_script()
+            ? WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES : WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
         WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
     webkit_user_content_manager_add_script(m_user_content_manager, wk_script);
     user_script script{
@@ -328,6 +329,7 @@ private:
     add_init_script("function(message) {\n\
   return window.webkit.messageHandlers.__webview__.postMessage(message);\n\
 }");
+    if (webview_tabs_is_background()) add_user_script(webview_tabs_background_script());
   }
 
   void window_settings(bool debug) {
@@ -348,7 +350,7 @@ private:
     gtk_compat::window_set_child(GTK_WINDOW(m_window), GTK_WIDGET(m_webview));
     gtk_compat::widget_set_visible(GTK_WIDGET(m_webview), true);
 
-    if (owns_window()) {
+    if (owns_window() && !webview_tabs_is_background()) {
       gtk_widget_grab_focus(GTK_WIDGET(m_webview));
       gtk_compat::widget_set_visible(GTK_WIDGET(m_window), true);
     }

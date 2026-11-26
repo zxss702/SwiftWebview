@@ -45,6 +45,14 @@ void *webview_tabs_next_related = nullptr;
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     [self webView:web didFailProvisionalNavigation:navigation withError:error];
 }
+- (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))completion {
+    BOOL allowed = webview_tabs_allows_navigation(action.request.URL.absoluteString.UTF8String);
+    completion(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+- (void)webView:(WKWebView *)web didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completion {
+    BOOL cancel = webview_tabs_is_background() && ![challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust];
+    completion(cancel ? NSURLSessionAuthChallengeCancelAuthenticationChallenge : NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
 - (void)webView:(WKWebView *)web decidePolicyForNavigationResponse:(WKNavigationResponse *)response decisionHandler:(void (^)(WKNavigationResponsePolicy))completion {
     if (response.isForMainFrame && [response.response isKindOfClass:[NSHTTPURLResponse class]]) {
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response.response;
@@ -53,9 +61,13 @@ void *webview_tabs_next_related = nullptr;
         NSString *value = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         self.owner.callback("http_status", self.identifier.UTF8String, value.UTF8String, self.owner.context);
     }
-    completion(WKNavigationResponsePolicyAllow);
+    NSString *disposition = [response.response isKindOfClass:[NSHTTPURLResponse class]]
+        ? [(NSHTTPURLResponse *)response.response valueForHTTPHeaderField:@"Content-Disposition"] : nil;
+    BOOL download = !response.canShowMIMEType || [disposition.lowercaseString hasPrefix:@"attachment"];
+    completion(webview_tabs_is_background() && download ? WKNavigationResponsePolicyCancel : WKNavigationResponsePolicyAllow);
 }
 - (WKWebView *)webView:(WKWebView *)web createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
+    if (!webview_tabs_allows_navigation(action.request.URL.absoluteString.UTF8String)) return nil;
     webview_tabs_next_configuration = (__bridge void *)configuration;
     void *page = self.owner.callback("popup", self.identifier.UTF8String, "", self.owner.context);
     webview_tabs_next_configuration = nullptr;
@@ -80,6 +92,22 @@ void *webview_tabs_next_related = nullptr;
     alert.messageText = frame.request.URL.host ?: @"Website"; alert.informativeText = message;
     [alert addButtonWithTitle:@"OK"]; [alert addButtonWithTitle:@"Cancel"];
     [alert beginSheetModalForWindow:self.owner.window completionHandler:^(NSModalResponse response) { completion(response == NSAlertFirstButtonReturn); }];
+}
+- (void)webView:(WKWebView *)web runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString *))completion {
+    if (!webview_tabs_is_background() && [self.oldUI respondsToSelector:_cmd]) {
+        [self.oldUI webView:web runJavaScriptTextInputPanelWithPrompt:prompt defaultText:defaultText initiatedByFrame:frame completionHandler:completion];
+    } else { completion(nil); }
+}
+- (void)webView:(WKWebView *)web runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *))completion {
+    if (!webview_tabs_is_background() && [self.oldUI respondsToSelector:_cmd]) {
+        [self.oldUI webView:web runOpenPanelWithParameters:parameters initiatedByFrame:frame completionHandler:completion];
+    } else { completion(nil); }
+}
+- (void)webView:(WKWebView *)web requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type decisionHandler:(void (^)(WKPermissionDecision))completion API_AVAILABLE(macos(12.0)) {
+    if (webview_tabs_is_background()) { completion(WKPermissionDecisionDeny); }
+    else if ([self.oldUI respondsToSelector:_cmd]) {
+        [self.oldUI webView:web requestMediaCapturePermissionForOrigin:origin initiatedByFrame:frame type:type decisionHandler:completion];
+    } else { completion(WKPermissionDecisionPrompt); }
 }
 - (void)dealloc {
     self.web.navigationDelegate = nil; self.web.UIDelegate = self.oldUI;
@@ -123,7 +151,7 @@ void *webview_tabs_create(webview_t root, webview_tabs_event_fn callback, void *
     // The opaque handle holds one strong reference until webview_tabs_destroy.
     return (__bridge_retained void *)state;
 }
-void webview_tabs_attach(void *raw, webview_t web, const char *identifier) {
+int webview_tabs_attach(void *raw, webview_t web, const char *identifier) {
     LogorythiaTabs *state = (__bridge LogorythiaTabs *)raw;
     LogorythiaTabPage *page = [[LogorythiaTabPage alloc] init];
     page.owner = state; page.identifier = [NSString stringWithUTF8String:identifier];
@@ -142,6 +170,7 @@ void webview_tabs_attach(void *raw, webview_t web, const char *identifier) {
     state.pages[page.identifier] = page; [state.tabs addTabViewItem:page.item];
     // The legacy page constructor installs its content view; restore the tab container.
     state.window.contentView = state.tabs;
+    return 1;
 }
 void webview_tabs_remove(void *raw, const char *identifier) {
     LogorythiaTabs *state = (__bridge LogorythiaTabs *)raw;
@@ -154,7 +183,7 @@ void webview_tabs_select(void *raw, const char *identifier, int show) {
     LogorythiaTabs *state = (__bridge LogorythiaTabs *)raw;
     LogorythiaTabPage *page = state.pages[[NSString stringWithUTF8String:identifier]];
     if (page) [state.tabs selectTabViewItem:page.item];
-    if (show) { [NSApp activateIgnoringOtherApps:YES]; [state.window makeKeyAndOrderFront:nil]; state.callback("visibility", "", "visible", state.context); }
+    if (show && !webview_tabs_is_background()) { [NSApp activateIgnoringOtherApps:YES]; [state.window makeKeyAndOrderFront:nil]; state.callback("visibility", "", "visible", state.context); }
 }
 void webview_tabs_interactive(void *raw, const char *identifier, int enabled) {
     LogorythiaTabs *state = (__bridge LogorythiaTabs *)raw;
@@ -168,6 +197,7 @@ void webview_tabs_title(void *raw, const char *identifier, const char *title) {
 }
 void webview_tabs_visible(void *raw, int visible) {
     LogorythiaTabs *state = (__bridge LogorythiaTabs *)raw;
+    if (webview_tabs_is_background()) visible = 0;
     if (visible) [state.window makeKeyAndOrderFront:nil]; else [state.window orderOut:nil];
     state.callback("visibility", "", visible ? "visible" : "hidden", state.context);
 }

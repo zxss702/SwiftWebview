@@ -58,11 +58,67 @@ void *webview_tabs_create(webview_t root, webview_tabs_event_fn cb, void *contex
     s->original = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(s->window,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(tabs_window_proc)));
     return s;
 }
-void webview_tabs_attach(void *raw, webview_t child, const char *id) {
+// Attach handlers before exposing the page to navigation or adopting it as a
+// popup. The completion runs on this STA and is pumped with a bounded deadline.
+static bool configure_background_page(ICoreWebView2 *web) {
+    EventRegistrationToken token{};
+    ComPtr<ICoreWebView2_18> web18;
+    if (FAILED(web->QueryInterface(IID_PPV_ARGS(&web18))) ||
+        FAILED(web18->add_LaunchingExternalUriScheme(Callback<ICoreWebView2LaunchingExternalUriSchemeEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2LaunchingExternalUriSchemeEventArgs *args)->HRESULT {
+                return args->put_Cancel(TRUE);
+            }).Get(), &token))) return false;
+
+    ComPtr<ICoreWebView2_10> web10;
+    if (FAILED(web->QueryInterface(IID_PPV_ARGS(&web10))) ||
+        FAILED(web10->add_BasicAuthenticationRequested(Callback<ICoreWebView2BasicAuthenticationRequestedEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2BasicAuthenticationRequestedEventArgs *args)->HRESULT {
+                return args->put_Cancel(TRUE);
+            }).Get(), &token))) return false;
+
+    ComPtr<ICoreWebView2_4> web4;
+    if (FAILED(web->QueryInterface(IID_PPV_ARGS(&web4))) ||
+        FAILED(web4->add_DownloadStarting(Callback<ICoreWebView2DownloadStartingEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs *args)->HRESULT {
+                args->put_Handled(TRUE); return args->put_Cancel(TRUE);
+            }).Get(), &token))) return false;
+
+    struct Interception {
+        bool completed = false;
+        HRESULT result = E_FAIL;
+    };
+    auto interception = std::make_shared<Interception>();
+    if (FAILED(web->CallDevToolsProtocolMethod(L"Page.setInterceptFileChooserDialog",
+        LR"({"enabled":true})", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [interception](HRESULT result, LPCWSTR)->HRESULT {
+                interception->result = result;
+                interception->completed = true;
+                return S_OK;
+            }).Get()))) return false;
+
+    const auto start = GetTickCount64();
+    while (!interception->completed && GetTickCount64() - start < 5000) {
+        if (MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT) == WAIT_FAILED) return false;
+        MSG message;
+        while (!interception->completed && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) {
+                PostQuitMessage(static_cast<int>(message.wParam));
+                return false;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+            if (GetTickCount64() - start >= 5000) return false;
+        }
+    }
+    return interception->completed && SUCCEEDED(interception->result);
+}
+
+int webview_tabs_attach(void *raw, webview_t child, const char *id) {
     auto *s = static_cast<TabWindow *>(raw); auto p = std::make_unique<TabPage>();
     p->owner=s; p->id=id; p->widget=static_cast<HWND>(webview_get_native_handle(child,WEBVIEW_NATIVE_HANDLE_KIND_UI_WIDGET));
     p->controller=static_cast<ICoreWebView2Controller *>(webview_get_native_handle(child,WEBVIEW_NATIVE_HANDLE_KIND_BROWSER_CONTROLLER));
     p->controller->get_CoreWebView2(&p->web); auto *page=p.get();
+    if (webview_tabs_is_background() && !configure_background_page(p->web.Get())) return 0;
     p->web->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>([page](ICoreWebView2*,ICoreWebView2NewWindowRequestedEventArgs *args)->HRESULT {
         struct PendingPopup {
             TabWindow *owner; std::string opener;
@@ -90,6 +146,13 @@ void webview_tabs_attach(void *raw, webview_t child, const char *id) {
     p->web->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>([page](ICoreWebView2*,ICoreWebView2NavigationStartingEventArgs *args)->HRESULT {
         LPWSTR uri=nullptr; args->get_Uri(&uri);
         page->navigationURI = uri ? uri : L""; CoTaskMemFree(uri);
+        if (webview_tabs_is_background()) {
+            const auto &wide=page->navigationURI;
+            const auto colon=wide.find(L':');
+            std::string prefix;
+            if (colon!=std::wstring::npos && colon<=5) prefix.assign(wide.begin(),wide.begin()+colon+1);
+            if (!webview_tabs_allows_navigation(prefix.c_str())) return args->put_Cancel(TRUE);
+        }
         BOOL redirect=FALSE; args->get_IsRedirected(&redirect);
         page->owner->callback(redirect?"redirect":"navigation_started",page->id.c_str(),"",page->owner->context);
         webview_tabs_title(page->owner,page->id.c_str(),"Loading..."); return S_OK;
@@ -127,6 +190,7 @@ void webview_tabs_attach(void *raw, webview_t child, const char *id) {
     ShowWindow(page->widget,SW_HIDE); EnableWindow(page->widget,FALSE);
     if(s->selected.empty()) webview_tabs_select(s,id,0);
     SendMessageW(s->window,WM_SIZE,0,0);
+    return 1;
 }
 void webview_tabs_remove(void *raw,const char *id) {
     auto *s=static_cast<TabWindow *>(raw); auto found=s->pages.find(id); if(found==s->pages.end()) return;
@@ -154,7 +218,7 @@ void webview_tabs_title(void *raw,const char *id,const char *title) {
     for(size_t i=0;i<s->order.size();++i) if(s->order[i]==id) TabCtrl_SetItem(s->strip,static_cast<int>(i),&item);
 }
 void webview_tabs_visible(void *raw,int visible) {
-    auto *s=static_cast<TabWindow *>(raw); ShowWindow(s->window,visible?SW_SHOW:SW_HIDE); if(visible) SetForegroundWindow(s->window);
+    auto *s=static_cast<TabWindow *>(raw); if(webview_tabs_is_background())visible=0; ShowWindow(s->window,visible?SW_SHOW:SW_HIDE); if(visible) SetForegroundWindow(s->window);
     s->callback("visibility","",visible?"visible":"hidden",s->context);
 }
 void webview_tabs_destroy(void *raw) {
@@ -184,7 +248,7 @@ void *webview_tabs_create(webview_t root,webview_tabs_event_fn cb,void *context)
         auto *s=static_cast<TabWindow *>(data);for(auto &pair:s->pages) if(pair.second->widget==widget) s->callback("selected",pair.first.c_str(),"",s->context);
     }),s); return s;
 }
-void webview_tabs_attach(void *raw,webview_t child,const char *id) {
+int webview_tabs_attach(void *raw,webview_t child,const char *id) {
     auto *s=static_cast<TabWindow *>(raw);auto p=std::make_unique<TabPage>();p->owner=s;p->id=id;
     p->widget=GTK_WIDGET(webview_get_native_handle(child,WEBVIEW_NATIVE_HANDLE_KIND_UI_WIDGET));p->label=gtk_label_new("New tab");
     auto *page=p.get(); auto *header=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);auto *close=gtk_button_new_with_label("×");
@@ -210,15 +274,48 @@ void webview_tabs_attach(void *raw,webview_t child,const char *id) {
         if (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED)) return FALSE;
         auto *p=static_cast<TabPage *>(data);auto code=std::to_string(error->code);p->owner->callback("navigation_error",p->id.c_str(),code.c_str(),p->owner->context);return FALSE;
     }),page);
+    if (webview_tabs_is_background()) {
+        g_signal_connect(page->widget,"script-dialog",G_CALLBACK(+[](WebKitWebView*,WebKitScriptDialog*,gpointer)->gboolean {
+            return TRUE; // Keep the default declined confirmation / empty prompt.
+        }),page);
+        g_signal_connect(page->widget,"run-file-chooser",G_CALLBACK(+[](WebKitWebView*,WebKitFileChooserRequest *request,gpointer)->gboolean {
+            webkit_file_chooser_request_cancel(request); return TRUE;
+        }),page);
+        g_signal_connect(page->widget,"permission-request",G_CALLBACK(+[](WebKitWebView*,WebKitPermissionRequest *request,gpointer)->gboolean {
+            webkit_permission_request_deny(request); return TRUE;
+        }),page);
+        g_signal_connect(page->widget,"authenticate",G_CALLBACK(+[](WebKitWebView*,WebKitAuthenticationRequest *request,gpointer)->gboolean {
+            webkit_authentication_request_cancel(request); return TRUE;
+        }),page);
+        g_signal_connect(page->widget,"print",G_CALLBACK(+[](WebKitWebView*,WebKitPrintOperation*,gpointer)->gboolean { return TRUE; }),page);
+    }
     g_signal_connect(page->widget,"decide-policy",G_CALLBACK(+[](WebKitWebView*,WebKitPolicyDecision *decision,WebKitPolicyDecisionType kind,gpointer data)->gboolean {
-        if(kind!=WEBKIT_POLICY_DECISION_TYPE_RESPONSE)return FALSE;
+        if(kind!=WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
+            if (webview_tabs_is_background()) {
+                auto *action=webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+                auto *request=webkit_navigation_action_get_request(action);
+                if (!webview_tabs_allows_navigation(webkit_uri_request_get_uri(request))) {
+                    webkit_policy_decision_ignore(decision); return TRUE;
+                }
+            }
+            return FALSE;
+        }
         auto *response=WEBKIT_RESPONSE_POLICY_DECISION(decision);if(!webkit_response_policy_decision_is_main_frame_main_resource(response))return FALSE;
         auto *p=static_cast<TabPage *>(data);auto *http=webkit_response_policy_decision_get_response(response);
         auto code=webkit_uri_response_get_status_code(http);auto *headers=webkit_uri_response_get_http_headers(http);const char *retry=headers?soup_message_headers_get_one(headers,"Retry-After"):nullptr;
         // Retry-After is sent separately, without serializing any other response header.
         auto json="{\"code\":"+std::to_string(code)+"}";p->owner->callback("http_status",p->id.c_str(),json.c_str(),p->owner->context);
-        if(retry)p->owner->callback("retry_after",p->id.c_str(),retry,p->owner->context);return FALSE;
+        if(retry)p->owner->callback("retry_after",p->id.c_str(),retry,p->owner->context);
+        if (webview_tabs_is_background()) {
+            const char *disposition=headers?soup_message_headers_get_one(headers,"Content-Disposition"):nullptr;
+            if (!webkit_response_policy_decision_is_mime_type_supported(response) ||
+                (disposition && g_ascii_strncasecmp(disposition,"attachment",10)==0)) {
+                webkit_policy_decision_ignore(decision); return TRUE;
+            }
+        }
+        return FALSE;
     }),page);
+    return 1;
 }
 void webview_tabs_remove(void *raw,const char *id) {
     auto *s=static_cast<TabWindow *>(raw);auto p=s->pages.find(id);if(p==s->pages.end())return;
@@ -232,7 +329,7 @@ void webview_tabs_select(void *raw,const char *id,int show) {
 }
 void webview_tabs_interactive(void *raw,const char *id,int enabled) {auto *s=static_cast<TabWindow *>(raw);auto p=s->pages.find(id);if(p!=s->pages.end())gtk_widget_set_sensitive(p->second->widget,enabled);}
 void webview_tabs_title(void *raw,const char *id,const char *title) {auto *s=static_cast<TabWindow *>(raw);auto p=s->pages.find(id);if(p!=s->pages.end())gtk_label_set_text(GTK_LABEL(p->second->label),title);}
-void webview_tabs_visible(void *raw,int visible) {auto *s=static_cast<TabWindow *>(raw);if(visible)gtk_window_present(s->window);else gtk_widget_set_visible(GTK_WIDGET(s->window),FALSE);s->callback("visibility","",visible?"visible":"hidden",s->context);}
+void webview_tabs_visible(void *raw,int visible) {auto *s=static_cast<TabWindow *>(raw);if(webview_tabs_is_background())visible=0;if(visible)gtk_window_present(s->window);else gtk_widget_set_visible(GTK_WIDGET(s->window),FALSE);s->callback("visibility","",visible?"visible":"hidden",s->context);}
 void webview_tabs_destroy(void *raw) {auto *s=static_cast<TabWindow *>(raw);if(!s)return;g_signal_handlers_disconnect_by_data(s->window,s);g_signal_handlers_disconnect_by_data(s->notebook,s);while(!s->pages.empty()){auto id=s->pages.begin()->first;webview_tabs_remove(s,id.c_str());}g_object_unref(s->notebook);delete s;}
 #endif
 void webview_tabs_configure(void *) {}

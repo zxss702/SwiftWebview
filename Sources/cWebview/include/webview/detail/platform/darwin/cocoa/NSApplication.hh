@@ -40,7 +40,8 @@ namespace detail {
 namespace cocoa {
 
 enum NSApplicationActivationPolicy : NSInteger {
-  NSApplicationActivationPolicyRegular = 0
+  NSApplicationActivationPolicyRegular = 0,
+  NSApplicationActivationPolicyAccessory = 1
 };
 
 enum NSEventMask : NSUInteger { NSEventMaskAny = NSUIntegerMax };

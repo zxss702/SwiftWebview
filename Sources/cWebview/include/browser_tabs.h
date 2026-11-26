@@ -6,8 +6,13 @@ extern "C" {
 // UI-thread API. Event strings are borrowed for the duration of the callback.
 // "popup" returns the newly created webview_t, without navigating it again.
 typedef void *(*webview_tabs_event_fn)(const char *, const char *, const char *, void *);
+// The worker sets this once, before creating its first browser or entering a UI loop.
+void webview_tabs_enable_background(void);
+int webview_tabs_is_background(void);
+const char *webview_tabs_background_script(void);
+int webview_tabs_allows_navigation(const char *url);
 void *webview_tabs_create(webview_t root, webview_tabs_event_fn callback, void *context);
-void webview_tabs_attach(void *tabs, webview_t page, const char *page_id);
+int webview_tabs_attach(void *tabs, webview_t page, const char *page_id);
 void webview_tabs_remove(void *tabs, const char *page_id);
 void webview_tabs_select(void *tabs, const char *page_id, int show);
 void webview_tabs_interactive(void *tabs, const char *page_id, int enabled);

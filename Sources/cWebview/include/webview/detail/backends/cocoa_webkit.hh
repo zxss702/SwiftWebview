@@ -92,6 +92,9 @@ class cocoa_wkwebview_engine : public engine_base {
 public:
   cocoa_wkwebview_engine(bool debug, void *window)
       : engine_base{!window}, m_app{NSApplication_get_sharedApplication()} {
+    if (webview_tabs_is_background()) {
+      NSApplication_setActivationPolicy(m_app, NSApplicationActivationPolicyAccessory);
+    }
     window_init(window);
     window_settings(debug);
     if (owns_window()) dispatch_size_default();
@@ -271,7 +274,7 @@ protected:
     objc::autoreleasepool arp;
     auto wk_script{WKUserScript_withSource(
         NSString_stringWithUTF8String(js),
-        WKUserScriptInjectionTimeAtDocumentStart, true)};
+        WKUserScriptInjectionTimeAtDocumentStart, js != webview_tabs_background_script())};
     // Script is retained when added.
     WKUserContentController_addUserScript(m_manager, wk_script);
     user_script script{
@@ -449,7 +452,7 @@ private:
     // Bundled apps have a default activation policy of
     // NSApplicationActivationPolicyRegular while non-bundled apps have a
     // default activation policy of NSApplicationActivationPolicyProhibited.
-    if (!is_app_bundled()) {
+    if (!webview_tabs_is_background() && !is_app_bundled()) {
       // "setActivationPolicy:" must be invoked before
       // "activateIgnoringOtherApps:" for activation to work.
       NSApplication_setActivationPolicy(app,
@@ -492,7 +495,7 @@ private:
     }
 
     NSObject_setValue_forKey(
-        preferences, yes_value,
+        preferences, NSNumber_numberWithBool(!webview_tabs_is_background()),
         NSString_stringWithUTF8String("fullScreenEnabled"));
 
 #if defined(__has_builtin)
@@ -543,9 +546,10 @@ private:
     add_init_script("function(message) {\n\
   return window.webkit.messageHandlers.__webview__.postMessage(message);\n\
 }");
+    if (webview_tabs_is_background()) add_user_script(webview_tabs_background_script());
     set_up_widget();
     NSWindow_set_contentView(m_window, m_widget);
-    if (owns_window()) {
+    if (owns_window() && !webview_tabs_is_background()) {
       NSWindow_makeKeyAndOrderFront(m_window);
     }
   }
