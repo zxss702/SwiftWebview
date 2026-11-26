@@ -331,5 +331,27 @@ void webview_tabs_interactive(void *raw,const char *id,int enabled) {auto *s=sta
 void webview_tabs_title(void *raw,const char *id,const char *title) {auto *s=static_cast<TabWindow *>(raw);auto p=s->pages.find(id);if(p!=s->pages.end())gtk_label_set_text(GTK_LABEL(p->second->label),title);}
 void webview_tabs_visible(void *raw,int visible) {auto *s=static_cast<TabWindow *>(raw);if(webview_tabs_is_background())visible=0;if(visible)gtk_window_present(s->window);else gtk_widget_set_visible(GTK_WIDGET(s->window),FALSE);s->callback("visibility","",visible?"visible":"hidden",s->context);}
 void webview_tabs_destroy(void *raw) {auto *s=static_cast<TabWindow *>(raw);if(!s)return;g_signal_handlers_disconnect_by_data(s->window,s);g_signal_handlers_disconnect_by_data(s->notebook,s);while(!s->pages.empty()){auto id=s->pages.begin()->first;webview_tabs_remove(s,id.c_str());}g_object_unref(s->notebook);delete s;}
+void webview_tabs_evaluate(webview_t page, const char *body, webview_tabs_evaluation_fn callback, void *context) {
+    struct Evaluation {
+        webview_tabs_evaluation_fn callback;
+        void *context;
+    };
+    auto *view = WEBKIT_WEB_VIEW(webview_get_native_handle(page, WEBVIEW_NATIVE_HANDLE_KIND_BROWSER_CONTROLLER));
+    webkit_web_view_call_async_javascript_function(view, body, -1, nullptr, nullptr, nullptr, nullptr,
+        +[](GObject *source, GAsyncResult *result, gpointer context) {
+            std::unique_ptr<Evaluation> evaluation(static_cast<Evaluation *>(context));
+            GError *error = nullptr;
+            auto *value = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(source), result, &error);
+            if (error) {
+                evaluation->callback(0, error->message, evaluation->context);
+                g_error_free(error);
+            } else {
+                auto *text = value ? jsc_value_to_string(value) : nullptr;
+                evaluation->callback(1, text ? text : "", evaluation->context);
+                g_free(text);
+            }
+            if (value) g_object_unref(value);
+        }, new Evaluation{callback, context});
+}
 #endif
 void webview_tabs_configure(void *) {}

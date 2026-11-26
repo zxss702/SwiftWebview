@@ -19,6 +19,10 @@ void webview_tabs_interactive(void *tabs, const char *page_id, int enabled);
 void webview_tabs_title(void *tabs, const char *page_id, const char *title);
 void webview_tabs_visible(void *tabs, int visible);
 void webview_tabs_destroy(void *tabs);
+#if defined(__linux__)
+typedef void (*webview_tabs_evaluation_fn)(int, const char *, void *);
+void webview_tabs_evaluate(webview_t page, const char *body, webview_tabs_evaluation_fn callback, void *context);
+#endif
 // Used only while WebKit synchronously creates an adopted popup.
 extern void *webview_tabs_next_configuration;
 extern void *webview_tabs_next_related;

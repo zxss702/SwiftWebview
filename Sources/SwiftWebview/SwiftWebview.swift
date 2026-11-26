@@ -132,6 +132,22 @@ public final class Webview: @unchecked Sendable {
         return self
     }
 
+    #if os(Linux)
+    /// Evaluate an asynchronous function in this exact WebKitGTK view.
+    public func evaluateFunction(_ body: String, completion: @escaping @Sendable (Bool, String) -> Void) {
+        guard !destroyed else {
+            completion(false, "page_closed")
+            return
+        }
+        let context = Unmanaged.passRetained(Box(completion)).toOpaque()
+        webview_tabs_evaluate(wv, body, { status, message, context in
+            guard let context else { return }
+            let completion = Unmanaged<Box<@Sendable (Bool, String) -> Void>>.fromOpaque(context).takeRetainedValue().value
+            completion(status != 0, message.map { String(cString: $0) } ?? "")
+        }, context)
+    }
+    #endif
+
     // MARK: - 窗口属性
 
     /// 设置窗口标题。
